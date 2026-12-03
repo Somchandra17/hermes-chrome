@@ -195,6 +195,8 @@ When your Hermes plugin is newer than the extension, the toolbar icon shows **â†
 1. **Plugin**: send your agent `Update Hermes Chrome: read https://raw.githubusercontent.com/whoisdhana/hermes-chrome/main/AGENT_INSTALL.md and follow it.`
 2. **Extension**: press **Update now** in the banner. It downloads the latest release, checks it, replaces the extension's files and reloads the extension. Pairing, settings and recordings stay.
 
+Finish active browser work and release **Make Hermes work on this tab** before updating or reloading. If only the extension changed, keep the gateway running. If you are testing a PR rather than using the latest release, follow the [source build instructions](AGENT_INSTALL.md#apply-a-requested-source-build-to-an-existing-installation) instead of **Update now**.
+
 **Update now** needs the small update helper, installed once on the computer that runs the browser (macOS or Linux, Python 3, no admin rights). An unpacked extension cannot rewrite its own files, so the helper does it for it. Run this after you have loaded the extension:
 
 ```bash
