@@ -54,6 +54,8 @@ async function connect() {
   if (ws && ws.readyState <= 1) return;
   const s = await settings();
   if (!s.enabled || !s.deviceKey) { setBadge('off'); return; }
+  if (ws && ws.readyState <= 1) return;
+  clearWorkGlows();
   const sock = new WebSocket(serverUrl(s)); // credentials go in the hello frame, never the URL
   ws = sock;
   relayReady = false;
@@ -97,6 +99,7 @@ async function connect() {
     clearInterval(pingTimer);
     if (ws === sock) ws = null;
     relayReady = false;
+    clearWorkGlows();
     tabLockSupported = false;
     clearTimeout(lockRequest?.timer);
     lockRequest = null;
@@ -264,6 +267,7 @@ chrome.runtime.onInstalled.addListener(() => { chrome.alarms.create('keepalive',
 chrome.alarms.onAlarm.addListener((a) => { if (a.name === 'keepalive') connect(); });
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local' || !['host', 'port', 'deviceKey', 'deviceName', 'enabled'].some((k) => k in changes)) return;
+  clearWorkGlows();
   ws?.close();
   ws = null;
   connect();
@@ -290,6 +294,7 @@ chrome.contextMenus.onClicked.addListener(async (info) => {
 });
 
 async function stopAgent() {
+  clearWorkGlows();
   await chrome.storage.local.set({ enabled: false });
   ws?.close();
   for (const tabId of attached) chrome.debugger.detach({ tabId }).catch(() => {});
@@ -338,6 +343,7 @@ function applyTabScope(scope, response) {
   if (scope?.token !== tabScope?.token || scope?.other !== tabScope?.other) {
     changed = true;
     scopeRevision++;
+    clearWorkGlows();
     if (!tabScope) previousTabId = lastTabId;
     tabScope = scope;
     lastTabId = scope ? null : previousTabId;
@@ -396,6 +402,7 @@ async function toggleTabLock({ operation, revision: expectedRevision, tabId, win
   }
   const socket = ws, id = crypto.randomUUID(), revision = scopeRevision;
   lockRequest = { id };
+  clearWorkGlows();
   let markerWritten = false;
   const checkSelection = async () => {
     const tab = await chrome.tabs.get(tabId).catch(() => null);
@@ -605,7 +612,11 @@ async function resolveTab(tabId) {
   return tab;
 }
 
-chrome.tabs.onRemoved.addListener((id) => { if (id === lastTabId) lastTabId = null; attached.delete(id); forgetTab(id); });
+chrome.tabs.onRemoved.addListener((id) => { if (id === lastTabId) lastTabId = null; clearWorkGlow(id); attached.delete(id); forgetTab(id); });
+chrome.tabs.onReplaced.addListener((_added, removed) => clearWorkGlow(removed));
+chrome.webNavigation.onCommitted.addListener(({ tabId, frameId, documentId }) => {
+  if (frameId === 0 && workGlows.get(tabId)?.documentId !== documentId) clearWorkGlow(tabId);
+});
 
 // ------------------------------------------------------------ which tabs the agent opened
 // own: tabs the agent created (safe to reuse for the next page). extra: opened with newTab for parallel
@@ -658,6 +669,7 @@ async function page(tabId, fn, args = {}, documentId) {
     await chrome.scripting.executeScript({ target: { tabId }, files: ['content.js'] });
     const s = await settings();
     await chrome.tabs.sendMessage(tabId, { hc: 1, fn: 'configure', args: { name: s.agentName } });
+    refreshWorkGlow(tabId);
     res = await send();
   }
   if (!res) throw new Error('Page did not respond (it may have navigated). Try again.');
@@ -898,7 +910,10 @@ const approvalWaiters = new Map();
 chrome.runtime.onMessage.addListener((msg, sender) => {
   if (msg?.approval && sender.id === chrome.runtime.id && sender.url?.startsWith(chrome.runtime.getURL('approve.html'))) approvalWaiters.get(msg.approval)?.(msg.answer);
 });
-async function askUser(tabId, { message, site = '', choices }) {
+function askUser(tabId, prompt) {
+  return withHumanWork(tabId, () => showApproval(tabId, prompt));
+}
+async function showApproval(tabId, { message, site = '', choices }) {
   const id = crypto.randomUUID();
   await chrome.storage.session.set({ [`approval:${id}`]: { message, site, choices } });
   if (tabId != null) pageQuiet(tabId, 'waiting', { message: 'Waiting for your OK in the Hermes Chrome window' });
@@ -1029,6 +1044,7 @@ const TAKEOVER_IDLE_MS = 15_000; // a takeover pause ends by itself this long af
 async function pause(reason, by = '') {
   if (hud.paused) return;
   hud.paused = true;
+  refreshWorkGlows();
   pausedBy = by;
   hud.pausedReason = reason;
   await setGroupStatus('⏸');
@@ -1046,6 +1062,7 @@ async function pause(reason, by = '') {
 
 function resume() {
   hud.paused = false;
+  refreshWorkGlows();
   pausedBy = '';
   hud.pausedReason = '';
   if (lastTabId != null) pageQuiet(lastTabId, 'resetTakeover');
@@ -1058,6 +1075,7 @@ function resume() {
 // Stop the current task: cancel chat turns, refuse tool calls for a while, clear the plan.
 function haltTask() {
   haltUntil = Date.now() + 20_000;
+  clearWorkGlows();
   for (const chatId of chatPorts.keys()) ws?.readyState === 1 && ws.send(JSON.stringify({ type: 'chat_cancel', chatId }));
   for (const w of pauseWaiters) w.reject(new Error('The user pressed Stop. Do not continue; wait for new instructions.'));
   pauseWaiters = [];
@@ -1092,10 +1110,154 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
   if (msg?.recorded && sender.tab?.id === rec?.tabId) onRecorded(msg.recorded);
 });
 
+// The glow belongs to actual work on a tab, not the last tab, tab group or lock. Short
+// calls remain visible briefly; a renewed lease also lets the page self-clear if the worker goes away.
+const workGlows = new Map();
+const humanWork = new Map();
+const workCaptures = new Map();
+const WORK_TAIL_MS = 650, WORK_FADE_MS = 250, WORK_LEASE_MS = 12_000;
+
+function sendWorkGlow(tabId, documentId, args, fn = 'workGlow') {
+  // This is a visual hint only. Never inject a content script (or resolve a new tab) for it.
+  return chrome.tabs.sendMessage(tabId, { hc: 1, fn, args }, { documentId }).catch(() => null);
+}
+
+async function activePageFrame(tabId) {
+  const frame = await chrome.webNavigation.getFrame({ tabId, frameId: 0 }).catch(() => null);
+  return frame?.documentLifecycle === 'active' ? frame : null;
+}
+
+function isWorkCurrent(request) {
+  return relayReady && !lockRequest && request?.socket === ws && ws?.readyState === 1
+    && request.revision === scopeRevision && Date.now() >= haltUntil;
+}
+
+function refreshWorkGlow(tabId, immediate = false) {
+  const work = workGlows.get(tabId);
+  if (!work) return Promise.resolve();
+  if (!isWorkCurrent(work.request)) return clearWorkGlow(tabId);
+  clearTimeout(work.timer);
+  const now = Date.now();
+  const waiting = hud.paused || humanWork.has(tabId);
+  const suppressed = waiting || workCaptures.has(tabId);
+  if (waiting) work.until = 0;
+  const until = work.active ? now + WORK_LEASE_MS : work.until;
+  if (work.active && !suppressed) {
+    work.timer = setTimeout(() => refreshWorkGlow(tabId), WORK_LEASE_MS / 2);
+  } else if (!work.active && until + WORK_FADE_MS > now) {
+    work.timer = setTimeout(() => refreshWorkGlow(tabId), until + WORK_FADE_MS - now);
+  } else if (!work.active) {
+    workGlows.delete(tabId);
+  }
+  return sendWorkGlow(tabId, work.documentId, { until: suppressed ? 0 : until, immediate: immediate || suppressed });
+}
+
+const refreshWorkGlows = () => Promise.all([...workGlows.keys()].map((tabId) => refreshWorkGlow(tabId)));
+
+function clearWorkGlow(tabId) {
+  const work = workGlows.get(tabId);
+  if (!work) return;
+  workGlows.delete(tabId);
+  clearTimeout(work.timer);
+  return sendWorkGlow(tabId, work.documentId, { immediate: true });
+}
+
+function clearWorkGlows() { for (const tabId of workGlows.keys()) clearWorkGlow(tabId); }
+
+async function withPageWork(tabId, request, fn, expectedDocumentId) {
+  const frame = isWorkCurrent(request) ? await activePageFrame(tabId) : null;
+  const documentId = frame?.documentId;
+  if (!isWorkCurrent(request) || !documentId || !/^https?:/.test(frame.url || '')
+      || (expectedDocumentId !== undefined && expectedDocumentId !== documentId)) return fn();
+  let work = workGlows.get(tabId);
+  if (work && work.documentId !== documentId) { clearWorkGlow(tabId); work = null; }
+  if (!work) workGlows.set(tabId, work = { documentId, request, active: 0, until: 0, timer: null });
+  work.active++;
+  refreshWorkGlow(tabId);
+  let finished = false;
+  try { const result = await fn(); finished = true; return result; } finally {
+    if (workGlows.get(tabId) === work && --work.active === 0) {
+      if (!finished) clearWorkGlow(tabId);
+      else { work.until = Date.now() + WORK_TAIL_MS; refreshWorkGlow(tabId); }
+    }
+  }
+}
+
+function readWithGlow(tabId, request, fn, args) {
+  return withPageWork(tabId, request, () => {
+    pageQuiet(tabId, 'reading');
+    return page(tabId, fn, args);
+  });
+}
+
+async function withHumanWork(tabId, fn) {
+  if (tabId == null) return fn();
+  humanWork.set(tabId, (humanWork.get(tabId) || 0) + 1);
+  refreshWorkGlow(tabId);
+  try { return await fn(); } finally {
+    const remaining = humanWork.get(tabId) - 1;
+    if (remaining) humanWork.set(tabId, remaining);
+    else humanWork.delete(tabId);
+    refreshWorkGlow(tabId);
+  }
+}
+
+const screenshotQueue = new Map();
+function queueScreenshot(tabId, fn) {
+  const next = (screenshotQueue.get(tabId) || Promise.resolve()).catch(() => {}).then(fn);
+  screenshotQueue.set(tabId, next);
+  return next.finally(() => { if (screenshotQueue.get(tabId) === next) screenshotQueue.delete(tabId); });
+}
+
+async function captureWithoutGlow(tab, capture, { visible = false, fullOverlay = false } = {}) {
+  const tabId = tab.id;
+  const revision = scopeRevision;
+  let interrupted = false;
+  const onActivated = ({ windowId }) => { if (windowId === tab.windowId) interrupted = true; };
+  const onCommitted = ({ tabId: committedTab, frameId }) => {
+    if (committedTab === tabId && frameId === 0) interrupted = true;
+  };
+  chrome.webNavigation.onCommitted.addListener(onCommitted);
+  if (visible) chrome.tabs.onActivated.addListener(onActivated);
+  let documentId;
+  workCaptures.set(tabId, (workCaptures.get(tabId) || 0) + 1);
+  try {
+    documentId = (await activePageFrame(tabId))?.documentId;
+    if (!documentId) return null;
+    const stillHere = async () => {
+      const frame = await activePageFrame(tabId);
+      return frame?.documentId === documentId && frame.url === tab.url
+        && (!visible || (await chrome.tabs.query({ windowId: tab.windowId, active: true }))[0]?.id === tabId)
+        && !interrupted && revision === scopeRevision && !lockRequest && (!visible || !tabScope);
+    };
+    if (!(await stillHere())) return null;
+    const hidden = fullOverlay
+      ? await sendWorkGlow(tabId, documentId, { on: false, render: true }, 'overlayVisible')
+      : await sendWorkGlow(tabId, documentId, { immediate: true, render: true });
+    if (hidden ? (!hidden.ok || !hidden.r) : workGlows.get(tabId)?.documentId === documentId) return null;
+    if (!(await stillHere())) return null;
+    const image = await capture();
+    return await stillHere() ? image : null;
+  } finally {
+    chrome.webNavigation.onCommitted.removeListener(onCommitted);
+    if (visible) chrome.tabs.onActivated.removeListener(onActivated);
+    if (fullOverlay && documentId) await sendWorkGlow(tabId, documentId, { on: true }, 'overlayVisible');
+    const remaining = workCaptures.get(tabId) - 1;
+    if (remaining) workCaptures.set(tabId, remaining);
+    else workCaptures.delete(tabId);
+    refreshWorkGlow(tabId, true);
+  }
+}
+
+const captureVisibleWithoutGlow = (tab, options) => captureWithoutGlow(tab,
+  () => chrome.tabs.captureVisibleTab(tab.windowId, options), { visible: true });
+
 // Every injected input is wrapped so the page can tell the agent's events from the human's.
-async function acting(tabId, fn) {
-  await pageQuiet(tabId, 'acting', { on: true });
-  try { return await fn(); } finally { setTimeout(() => pageQuiet(tabId, 'acting', { on: false }), 300); }
+async function acting(tabId, request, fn, documentId) {
+  return withPageWork(tabId, request, async () => {
+    await pageQuiet(tabId, 'acting', { on: true });
+    try { return await fn(); } finally { setTimeout(() => pageQuiet(tabId, 'acting', { on: false }), 300); }
+  }, documentId);
 }
 
 // ------------------------------------------------------------ notifications
@@ -1118,7 +1280,8 @@ let runId = 0, runStart = 0, lastActivityAt = 0;
 async function thumbnail(tab) {
   if (!tab.active || tabScope || lockRequest) return null;
   try {
-    const url = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'jpeg', quality: 60 });
+    const url = await captureVisibleWithoutGlow(tab, { format: 'jpeg', quality: 60 });
+    if (!url) return null;
     const bmp = await createImageBitmap(await (await fetch(url)).blob());
     const scale = Math.min(1, 480 / bmp.width);
     const c = new OffscreenCanvas(Math.round(bmp.width * scale), Math.round(bmp.height * scale));
@@ -1160,12 +1323,12 @@ const METHODS = {
     return { tabs, text: JSON.stringify(tabs), tabLock: { state: tabScope ? (selected ? 'locked' : 'unavailable') : 'off' } };
   },
 
-  async tab_open({ url, why, newTab }) {
+  async tab_open({ url, why, newTab }, request) {
     refuseUnsafeUrl(url);
     if (await hostBlocked(url)) throw new Error(`The user has blocked the agent on ${new URL(url).hostname}.`);
     if (!newTab) { // one tab by default: load the page in the agent's main tab
       const main = await mainTab();
-      if (main) return METHODS.navigate({ tabId: main.id, url, why });
+      if (main) return METHODS.navigate({ tabId: main.id, url, why }, request);
     }
     const from = lastTabId != null ? await chrome.tabs.get(lastTabId).catch(() => null) : null;
     await checkNavigation(from?.id ?? null, from?.url || '', url, why);
@@ -1180,6 +1343,8 @@ const METHODS = {
     await waitForLoad(tab.id);
     refuseCertError(tab.id);
     pushHud();
+    // A tab-level load notification cannot tell whether the agent or the user chose the committed document.
+    // The next tool that works in the page can light it; this delay alone must not light a replacement page.
     await readingPause();
     logActivity(tab.id, 'open', why || `Opened ${hostOf(url)}`);
     return ok(summary(await chrome.tabs.get(tab.id)));
@@ -1191,17 +1356,17 @@ const METHODS = {
     return ok(`closed tab ${tab.id}`);
   },
 
-  async navigate({ tabId, url, why }) {
+  async navigate({ tabId, url, why }, request) {
     refuseUnsafeUrl(url);
     const tab = await resolveTab(tabId);
+    const documentId = (await activePageFrame(tab.id))?.documentId ?? null;
     if (url !== 'back' && url !== 'forward') await checkNavigation(tab.id, tab.url, url, why);
-    if (url === 'back') await chrome.tabs.goBack(tab.id);
-    else if (url === 'forward') await chrome.tabs.goForward(tab.id);
-    else {
-      if (await hostBlocked(url)) throw new Error(`The user has blocked the agent on ${new URL(url).hostname}.`);
-      await sleep(350);
-      await chrome.tabs.update(tab.id, { url });
-    }
+    if (url !== 'back' && url !== 'forward' && await hostBlocked(url)) throw new Error(`The user has blocked the agent on ${new URL(url).hostname}.`);
+    await withPageWork(tab.id, request, async () => {
+      if (url === 'back') await chrome.tabs.goBack(tab.id);
+      else if (url === 'forward') await chrome.tabs.goForward(tab.id);
+      else { await sleep(350); await chrome.tabs.update(tab.id, { url }); }
+    }, documentId);
     await sleep(200);
     await waitForLoad(tab.id);
     refuseCertError(tab.id);
@@ -1211,48 +1376,45 @@ const METHODS = {
     return ok(summary(await chrome.tabs.get(tab.id)));
   },
 
-  async read_page({ tabId, interactiveOnly }) {
+  async read_page({ tabId, interactiveOnly }, request) {
     const tab = await resolveTab(tabId);
-    pageQuiet(tab.id, 'reading');
-    return ok(await page(tab.id, 'outline', { interactiveOnly }));
+    return ok(await readWithGlow(tab.id, request, 'outline', { interactiveOnly }));
   },
 
-  async find({ tabId, query }) {
+  async find({ tabId, query }, request) {
     const tab = await resolveTab(tabId);
-    pageQuiet(tab.id, 'reading');
-    return ok(await page(tab.id, 'find', { query }));
+    return ok(await readWithGlow(tab.id, request, 'find', { query }));
   },
 
-  async get_text({ tabId, maxChars }) {
+  async get_text({ tabId, maxChars }, request) {
     const tab = await resolveTab(tabId);
-    pageQuiet(tab.id, 'reading');
-    return ok(await page(tab.id, 'text', { maxChars }));
+    return ok(await readWithGlow(tab.id, request, 'text', { maxChars }));
   },
 
-  async extract({ tabId, multiple, listSelectorHint, maxItems }) {
+  async extract({ tabId, multiple, listSelectorHint, maxItems }, request) {
     const tab = await resolveTab(tabId); // refuses blocked sites; watched sites are fine for reading
-    pageQuiet(tab.id, 'reading');
-    const res = await page(tab.id, 'extract', { multiple, listSelectorHint, maxItems });
+    const res = await readWithGlow(tab.id, request, 'extract', { multiple, listSelectorHint, maxItems });
     logActivity(tab.id, 'extract', multiple ? `Read ${res.items.length} items on ${hostOf(tab.url)}` : `Read ${hostOf(tab.url)} for extraction`);
     return { ...res, tabId: tab.id };
   },
 
   async screenshot({ tabId, forPing }) {
-    const tab = await resolveTab(tabId);
-    if (forPing && await hostWatched(tab.url)) return { text: 'no picture of this site leaves the browser' }; // bank, mail, payments
-    await chrome.tabs.update(tab.id, { active: true });
-    await pageQuiet(tab.id, 'overlayVisible', { on: false });
-    try {
-      const { data } = await cdp(tab.id, 'Page.captureScreenshot', { format: 'jpeg', quality: 70 });
-      return { image: { data, mimeType: 'image/jpeg' }, text: summary(tab) };
-    } finally {
-      await pageQuiet(tab.id, 'overlayVisible', { on: true });
-    }
+    const { id } = await resolveTab(tabId);
+    return queueScreenshot(id, async () => {
+      const tab = await resolveTab(id);
+      if (forPing && await hostWatched(tab.url)) return { text: 'no picture of this site leaves the browser' }; // bank, mail, payments
+      await chrome.tabs.update(tab.id, { active: true });
+      const shot = await captureWithoutGlow(tab,
+        () => cdp(tab.id, 'Page.captureScreenshot', { format: 'jpeg', quality: 70 }), { fullOverlay: true });
+      if (!shot) throw new Error('The page changed or was not ready for a screenshot. Try again.');
+      return { image: { data: shot.data, mimeType: 'image/jpeg' }, text: summary(tab) };
+    });
   },
 
-  async click({ tabId, ref, x, y, double, button, why }) {
+  async click({ tabId, ref, x, y, double, button, why }, request) {
     const tab = await resolveTab(tabId);
     const guard = await approvedDocument(tab);
+    const documentId = guard?.documentId ?? (await activePageFrame(tab.id))?.documentId ?? null;
     let desc = `(${x}, ${y})`, size = 24;
     if (ref) {
       let w, h;
@@ -1270,47 +1432,52 @@ const METHODS = {
       : 'ok';
     typedSince.delete(tab.id);
     if (checked !== 'asked') await maybeConfirm(tab.id, desc, tab.url);
-    await acting(tab.id, async () => {
+    if (guard) await guard.check();
+    await acting(tab.id, request, async () => {
       await pointAt(tab.id, x, y, ref, size);
       await verifyTarget(tab, { ref, x, y, desc }); // the page may have changed while the user was deciding
       await Promise.all([pageQuiet(tab.id, 'press', { x, y }), mouseClick(tab.id, x, y, { button, clickCount: double ? 2 : 1, guard })]);
-    });
+    }, documentId);
     const t = await afterAction(tab.id);
     logActivity(tab.id, 'click', why || `Clicked ${desc.replace(/^e\d+ /, '')}`);
     return ok(`clicked ${desc}${t && t.url !== tab.url ? ` → now at ${t.url}` : ''}`);
   },
 
-  async type({ tabId, ref, text, clear, submit, why, secret }) {
+  async type({ tabId, ref, text, clear, submit, why, secret }, request) {
     const tab = await resolveTab(tabId);
     const guard = await approvedDocument(tab);
+    const documentId = guard?.documentId ?? (await activePageFrame(tab.id))?.documentId ?? null;
     await maybeAskSite(tab);
     if (submit) await checkIntent(tab.id, { action: 'type and submit', target: secret ? 'a hidden value' : `"${text.slice(0, 200)}"`, url: tab.url, why });
     if (!submit) typedSince.set(tab.id, secret ? 'a hidden value' : text); else typedSince.delete(tab.id);
     await maybeConfirm(tab.id, `${secret ? 'a hidden value' : `"${text.length > 40 ? text.slice(0, 39) + '…' : text}"`}${submit ? ' and submit' : ''}`, tab.url, 'type');
-    await acting(tab.id, () => typeInto(tab, { ref, text, clear, submit, guard }));
+    if (guard) await guard.check();
+    await acting(tab.id, request, () => typeInto(tab, { ref, text, clear, submit, guard }), documentId);
     const t = submit ? await afterAction(tab.id) : null;
     logActivity(tab.id, 'type', why || (secret ? 'Typed a hidden value' : `Typed "${text.length > 40 ? text.slice(0, 39) + '…' : text}"`));
     return ok(`typed ${text.length} chars${ref ? ` into ${ref}` : ''}${submit ? ' and pressed Enter' : ''}${t && t.url !== tab.url ? ` → now at ${t.url}` : ''}`);
   },
 
-  async press_key({ tabId, key, why }) {
+  async press_key({ tabId, key, why }, request) {
     const tab = await resolveTab(tabId);
     const guard = await approvedDocument(tab);
+    const documentId = guard?.documentId ?? (await activePageFrame(tab.id))?.documentId ?? null;
     await maybeAskSite(tab);
     if (/^(Enter|NumpadEnter)$/i.test(key) && typedSince.has(tab.id)) {
       await checkIntent(tab.id, { action: 'submit', target: `"${typedSince.get(tab.id).slice(0, 200)}" with Enter`, url: tab.url, why });
       typedSince.delete(tab.id);
     }
     await maybeConfirm(tab.id, key, tab.url, 'press');
-    await acting(tab.id, () => pressKey(tab.id, key, guard));
+    if (guard) await guard.check();
+    await acting(tab.id, request, () => pressKey(tab.id, key, guard), documentId);
     const t = await afterAction(tab.id);
     logActivity(tab.id, 'key', why || `Pressed ${key}`);
     return ok(`pressed ${key}${t && t.url !== tab.url ? ` → now at ${t.url}` : ''}`);
   },
 
-  async scroll({ tabId, ref, direction = 'down', amount = 600, why }) {
+  async scroll({ tabId, ref, direction = 'down', amount = 600, why }, request) {
     const tab = await resolveTab(tabId);
-    return acting(tab.id, async () => {
+    return acting(tab.id, request, async () => {
       if (ref) {
         const { x, y, desc } = await page(tab.id, 'locate', { ref });
         await pointAt(tab.id, x, y, ref);
@@ -1343,32 +1510,34 @@ const METHODS = {
 
   async handoff({ tabId, message, timeoutSec = 600 }) {
     const tab = await resolveTab(tabId);
-    await chrome.tabs.update(tab.id, { active: true });
-    await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
-    await setGroupStatus('✋');
-    const s = await settings();
-    notify(`${s.agentName} needs you`, `${message} (${hostOf(tab.url)})`, tab.id);
-    logActivity(tab.id, 'handoff', `Asked you: ${message}`);
-    let status;
-    needsYou++;
-    refreshIndicators();
-    try {
-      status = await page(tab.id, 'handoff', { message, timeoutSec });
-    } catch {
-      status = 'page-changed';
-    } finally {
-      needsYou--;
+    return withHumanWork(tab.id, async () => {
+      await chrome.tabs.update(tab.id, { active: true });
+      await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+      await setGroupStatus('✋');
+      const s = await settings();
+      notify(`${s.agentName} needs you`, `${message} (${hostOf(tab.url)})`, tab.id);
+      logActivity(tab.id, 'handoff', `Asked you: ${message}`);
+      let status;
+      needsYou++;
       refreshIndicators();
-    }
-    const t = await chrome.tabs.get(tab.id);
-    const note = { solved: 'The challenge on the page was completed by the user. Continue from where the page is now.', done: 'The user says they are done.', skipped: 'The user skipped this step.', timeout: 'No response before the timeout.', 'page-changed': 'The page navigated while waiting (the user probably completed the step).' }[status];
-    return ok(`${note} Now at ${t.url}. Call read_page to continue.`);
+      try {
+        status = await page(tab.id, 'handoff', { message, timeoutSec });
+      } catch {
+        status = 'page-changed';
+      } finally {
+        needsYou--;
+        refreshIndicators();
+      }
+      const t = await chrome.tabs.get(tab.id);
+      const note = { solved: 'The challenge on the page was completed by the user. Continue from where the page is now.', done: 'The user says they are done.', skipped: 'The user skipped this step.', timeout: 'No response before the timeout.', 'page-changed': 'The page navigated while waiting (the user probably completed the challenge).' }[status];
+      return ok(`${note} Now at ${t.url}. Call read_page to continue.`);
+    });
   },
 
   // Several steps in one round trip. Each step runs through the same checks as a single call (a why on every
   // change, new-site prompt, risky/watched approval, pause and Stop). Stops at the first error, and when a step
   // moves the page somewhere else before steps that rely on element refs from the old page.
-  async batch({ tabId, actions = [] }) {
+  async batch({ tabId, actions = [] }, request) {
     if (!Array.isArray(actions) || !actions.length) throw new Error('batch needs a non-empty actions list');
     if (actions.length > BATCH_MAX) throw new Error(`batch takes at most ${BATCH_MAX} actions; split the work`);
     const revision = scopeRevision;
@@ -1387,7 +1556,7 @@ const METHODS = {
       const tab = await resolveTab(params.tabId ?? tabId);
       const before = tab.url;
       try {
-        const r = await METHODS[action]({ ...params, tabId: tab.id });
+        const r = await METHODS[action]({ ...params, tabId: tab.id }, request);
         results.push(`${label}: ${r?.text ?? 'done'}`);
       } catch (e) {
         results.push(`${label}: FAILED: ${e?.message || e}`);
@@ -1404,12 +1573,12 @@ const METHODS = {
     return ok(results.join('\n'));
   },
 
-  async eval_js({ tabId, expression }) {
+  async eval_js({ tabId, expression }, request) {
     const s = await settings();
     if (!s.allowEval) throw new Error('eval_js is disabled. The user can enable it in the Hermes Chrome options.');
     const tab = await resolveTab(tabId);
     if (await hostWatched(tab.url)) throw new Error(`eval_js is not allowed on ${hostOf(tab.url)} (a site that needs the user's OK for every action).`);
-    const r = await cdp(tab.id, 'Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+    const r = await withPageWork(tab.id, request, () => cdp(tab.id, 'Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }));
     if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
     return ok(JSON.stringify(r.result.value ?? null));
   },
@@ -1446,7 +1615,7 @@ const METHODS = {
   },
 
   // Replay a recorded workflow step by step; on the first failure, hand back to the agent with context.
-  async replay({ name, steps }) {
+  async replay({ name, steps }, request) {
     if (!Array.isArray(steps) || !steps.length) throw new Error('replay needs steps');
     hud.plan = { steps: steps.map(stepLabel), done: 0 };
     newRun();
@@ -1458,7 +1627,7 @@ const METHODS = {
       await setGroupStatus('⏳');
       pushHud();
       try {
-        await replayStep(st, why);
+        await replayStep(st, why, request);
       } catch (e) {
         return ok(`Replay of "${name}" stopped at step ${i + 1}/${steps.length} (${stepLabel(st)}): ${e.message}. `
           + `Steps 1-${i} are done. Look at the page (read_page) and finish the remaining steps yourself: `
@@ -1480,27 +1649,30 @@ function stepLabel(s) {
   }[s.action] || s.action;
 }
 
-async function replayStep(st, why) {
+async function replayStep(st, why, request) {
   if (st.action === 'open') {
     const tabs = await agentTabs();
-    return tabs.length && lastTabId != null ? METHODS.navigate({ url: st.url, why }) : METHODS.tab_open({ url: st.url, why });
+    return tabs.length && lastTabId != null ? METHODS.navigate({ url: st.url, why }, request) : METHODS.tab_open({ url: st.url, why }, request);
   }
-  if (st.action === 'navigate') return METHODS.navigate({ url: st.url, why });
+  if (st.action === 'navigate') return METHODS.navigate({ url: st.url, why }, request);
   const tab = await resolveTab();
-  if (st.action === 'key') return METHODS.press_key({ key: st.key, why });
-  const ref = await page(tab.id, 'resolveTarget', { target: st.target, timeoutMs: 10_000 });
-  if (st.action === 'click') return METHODS.click({ ref, why });
+  if (st.action === 'key') return METHODS.press_key({ tabId: tab.id, key: st.key, why }, request);
+  const documentId = (await activePageFrame(tab.id))?.documentId ?? null;
+  const ref = await withPageWork(tab.id, request, () => page(tab.id, 'resolveTarget', { target: st.target, timeoutMs: 10_000 }), documentId);
+  if (st.action === 'click') return METHODS.click({ tabId: tab.id, ref, why }, request);
   if (st.action === 'type' && st.secret) { // never replay secrets: focus the field and let the human type it
-    await METHODS.click({ ref, why });
-    return METHODS.handoff({ message: `Please type your ${st.target?.name || 'password'} here, then press Done.` });
+    await METHODS.click({ tabId: tab.id, ref, why }, request);
+    return METHODS.handoff({ tabId: tab.id, message: `Please type your ${st.target?.name || 'password'} here, then press Done.` });
   }
-  if (st.action === 'type') return METHODS.type({ ref, text: String(st.value ?? ''), clear: true, why });
+  if (st.action === 'type') return METHODS.type({ tabId: tab.id, ref, text: String(st.value ?? ''), clear: true, why }, request);
   if (st.action === 'select') {
     await maybeAskSite(tab);
     await maybeConfirm(tab.id, `"${st.label || st.value}"`, tab.url, 'choose');
     const { x, y } = await page(tab.id, 'locate', { ref });
-    await acting(tab.id, () => pointAt(tab.id, x, y, ref));
-    if (!(await page(tab.id, 'selectOption', { ref, value: st.value }))) throw new Error(`option "${st.label || st.value}" is not available`);
+    await acting(tab.id, request, async () => {
+      await pointAt(tab.id, x, y, ref);
+      if (!(await page(tab.id, 'selectOption', { ref, value: st.value }))) throw new Error(`option "${st.label || st.value}" is not available`);
+    }, documentId);
     return logActivity(tab.id, 'select', why);
   }
   throw new Error(`unknown step type ${st.action}`);
@@ -1625,7 +1797,7 @@ chrome.runtime.onConnect.addListener((port) => {
       }
       const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
       const dataUrl = tab && /^https?:/.test(tab.url || '')
-        ? await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'jpeg', quality: 80 }).catch(() => null) : null;
+        ? await captureVisibleWithoutGlow(tab, { format: 'jpeg', quality: 80 }).catch(() => null) : null;
       port.postMessage({ type: 'capture', dataUrl, title: tab?.title });
       return;
     }
@@ -1814,7 +1986,7 @@ async function handle({ id, method, params, tabLock }) {
     if (revision !== scopeRevision || socket !== ws) throw new Error('The tab lock or browser connection changed.');
     if (method !== 'handoff') setGroupStatus('⏳');
     pushHud();
-    const result = await METHODS[method](params || {});
+    const result = await METHODS[method](params || {}, { socket, revision });
     if (revision !== scopeRevision) throw new Error('The tab lock changed. Start a new browser request.');
     reply({ result });
   } catch (e) {

@@ -249,6 +249,162 @@ try {
     assert.match(outline, /textbox "Full name"/);
     assert.match(outline, /button "Continue"/);
   });
+  const mainFixture = () => ctx.pages().find((pg) => pg.url() === `http://127.0.0.1:${PAGE_PORT}/`);
+  const pixel = (p, data, x = 0, y = 0) => p.evaluate(async ({ data, x, y }) => {
+    const img = new Image();
+    img.src = data;
+    await img.decode();
+    const ctx = document.createElement('canvas').getContext('2d');
+    ctx.drawImage(img, -x, -y);
+    return Array.from(ctx.getImageData(0, 0, 1, 1).data);
+  }, { data, x, y });
+  const edgePixel = async (p) => pixel(p, `data:image/png;base64,${(await p.screenshot({ clip: { x: 2, y: 200, width: 1, height: 1 } })).toString('base64')}`);
+  const white = [255, 255, 255, 255];
+  const assertVioletEdge = async (p) => {
+    const [r, g, b] = await edgePixel(p);
+    assert.ok(b - r >= 14 && r > g && g < 200, `work paints a saturated violet edge, got ${[r, g, b]}`);
+  };
+  await step('page work lights the viewport edges and fades back to idle', async () => {
+    const p = mainFixture();
+    await sleep(1300);
+    assert.deepEqual(await edgePixel(p), white, 'an idle Hermes tab is unlit');
+    await call('get_text', { tabId });
+    await sleep(140);
+    await assertVioletEdge(p);
+    await p.screenshot({ path: path.join(SHOTS, 'hc-working-tab-glow.png') });
+    await sleep(1300);
+    assert.deepEqual(await edgePixel(p), white, 'the glow clears after work');
+  });
+  await step('working edge is high contrast and its highlight moves only with motion enabled', async () => {
+    const p = mainFixture();
+    const topStrip = async () => {
+      const width = p.viewportSize().width;
+      const png = (await p.screenshot({ clip: { x: 0, y: 5, width, height: 1 } })).toString('base64');
+      return p.evaluate(async ({ png, width }) => {
+        const img = new Image();
+        img.src = `data:image/png;base64,${png}`;
+        await img.decode();
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = 1;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0);
+        const rgba = ctx.getImageData(0, 0, width, 1).data;
+        return Array.from({ length: 21 }, (_, i) => rgba[Math.round((i + 1) * width / 22) * 4 + 1]);
+      }, { png, width });
+    };
+    await sw.evaluate((id) => {
+      const request = { socket: ws, revision: scopeRevision };
+      globalThis.__motionWork = withPageWork(id, request, () => Promise.race([
+        new Promise((resolve) => { globalThis.__finishMotionWork = resolve; }), sleep(6000),
+      ]));
+    }, tabId);
+    try {
+      await sleep(210);
+      const first = await topStrip();
+      await sleep(650);
+      const second = await topStrip();
+      assert.ok(first.filter((g, i) => Math.abs(g - second[i]) > 10).length >= 3, 'a distinct highlight travels across the edge');
+      await assertVioletEdge(p);
+      await p.emulateMedia({ reducedMotion: 'reduce' });
+      const still = await topStrip();
+      await sleep(360);
+      assert.deepEqual(await topStrip(), still, 'reduced motion keeps the edge steady');
+    } finally {
+      await sw.evaluate(async () => { globalThis.__finishMotionWork?.(); await globalThis.__motionWork; });
+      await p.emulateMedia({ reducedMotion: 'no-preference' });
+    }
+  });
+  await step('reduced-motion glow follows work across tabs and stays out of screenshots', async () => {
+    const p = mainFixture();
+    const otherUrl = `http://127.0.0.1:${PAGE_PORT}/two`;
+    const otherId = JSON.parse((await call('tab_open', { url: otherUrl, newTab: true })).text).tabId;
+    const other = ctx.pages().find((pg) => pg.url() === otherUrl);
+    try {
+      await Promise.all([p, other].map((pg) => pg.emulateMedia({ reducedMotion: 'reduce' })));
+      await sleep(1150);
+      await call('get_text', { tabId });
+      await sleep(140);
+      assert.deepEqual(await edgePixel(other), white, 'the other grouped tab is idle');
+      const [a, b] = await Promise.all([call('get_text', { tabId }), call('get_text', { tabId: otherId })]);
+      assert.match(a.text, /Sign up/);
+      assert.match(b.text, /Page two/);
+      await sleep(150);
+      await assertVioletEdge(p);
+      await assertVioletEdge(other);
+      const shots = await Promise.all([call('screenshot', { tabId: otherId }), call('screenshot', { tabId: otherId })]);
+      for (const shot of shots) {
+        const image = shot.content.find((c) => c.type === 'image');
+        assert.deepEqual(await pixel(other, `data:${image.mimeType};base64,${image.data}`, 2, 200), white, 'neither overlapping capture has glow');
+      }
+      await call('get_text', { tabId: otherId });
+      const attachment = await sw.evaluate(async (id) => thumbnail(await chrome.tabs.get(id)), otherId);
+      assert.ok(attachment, 'the visible-tab thumbnail was captured');
+      assert.deepEqual(await pixel(other, attachment, 1, 80), white, 'activity thumbnails also exclude the glow');
+      await Promise.all([call('get_text', { tabId }), call('get_text', { tabId: otherId })]);
+      await assertVioletEdge(other);
+      await sw.evaluate(() => pause('Test pause'));
+      assert.deepEqual(await edgePixel(p), white);
+      assert.deepEqual(await edgePixel(other), white);
+      await sw.evaluate(() => resume());
+      assert.deepEqual(await edgePixel(p), white, 'resume does not revive work that already ended');
+    } finally {
+      await sw.evaluate(() => resume());
+      await p.emulateMedia({ reducedMotion: 'no-preference' });
+      await call('tab_close', { tabId: otherId });
+      await p.bringToFront();
+      await call('read_page', { tabId });
+    }
+  });
+  await step('visible capture is discarded if its tab navigates away and back', async () => {
+    const p = mainFixture();
+    await p.bringToFront();
+    const result = sw.evaluate(async (id) => {
+      const tab = await chrome.tabs.get(id);
+      return captureWithoutGlow(tab, () => new Promise((resolve) => { globalThis.__finishInterruptedCapture = resolve; }), { visible: true });
+    }, tabId);
+    try {
+      await p.waitForFunction(() => document.visibilityState === 'visible');
+      let started = false;
+      for (let i = 0; i < 30 && !started; i++) {
+        started = await sw.evaluate(() => !!globalThis.__finishInterruptedCapture);
+        if (!started) await sleep(40);
+      }
+      assert.ok(started, 'capture reached the browser');
+      await p.goto(`http://127.0.0.1:${PAGE_PORT}/two`);
+      await p.goBack();
+      assert.equal(p.url(), `http://127.0.0.1:${PAGE_PORT}/`);
+    } finally {
+      await sw.evaluate(() => { globalThis.__finishInterruptedCapture?.('capture from intermediate page'); });
+      assert.equal(await result, null);
+      outline = (await call('read_page', { tabId })).text;
+    }
+  });
+  await step('a relay reconnect clears old work without relighting it', async () => {
+    const p = mainFixture();
+    await p.emulateMedia({ reducedMotion: 'reduce' });
+    try {
+      await sw.evaluate((id) => {
+        const request = { socket: ws, revision: scopeRevision };
+        globalThis.__oldGlowSocket = ws;
+        globalThis.__oldGlowRequest = request;
+        globalThis.__glowWork = withPageWork(id, request, () => new Promise((resolve) => { globalThis.__finishGlowWork = resolve; }));
+      }, tabId);
+      await sleep(150);
+      await assertVioletEdge(p);
+      await sw.evaluate(() => chrome.storage.local.set({ deviceName: 'Glow reconnect fixture' }));
+      for (let i = 0; i < 50 && !(await sw.evaluate(() => ws && ws !== globalThis.__oldGlowSocket && relayReady)); i++) await sleep(100);
+      assert.equal(await sw.evaluate(() => ws && ws !== globalThis.__oldGlowSocket && relayReady), true);
+      assert.deepEqual(await edgePixel(p), white);
+      await sw.evaluate((id) => withPageWork(id, globalThis.__oldGlowRequest, async () => {}), tabId);
+      assert.deepEqual(await edgePixel(p), white, 'an old request cannot borrow a new socket');
+      await call('get_text', { tabId });
+      await assertVioletEdge(p);
+    } finally {
+      await sw.evaluate(async () => { globalThis.__finishGlowWork?.(); await globalThis.__glowWork; });
+      await p.emulateMedia({ reducedMotion: 'no-preference' });
+    }
+  });
   await step('type + click (trusted input)', async () => {
     await call('type', { tabId, ref: refOf(outline, /textbox "Full name"/), text: 'Ada Lovelace', why: 'Entering your name' });
     await call('click', { tabId, ref: refOf(outline, /button "Continue"/), why: 'Moving to the next page' });
@@ -291,10 +447,17 @@ try {
   await step('scroll', async () => assert.match((await call('scroll', { tabId, direction: 'down', amount: 800 })).text, /scrolled 0,[1-9]/));
   await step('handoff: Done via keyboard', async () => {
     const p = ctx.pages().find((pg) => pg.url().startsWith(`http://127.0.0.1:${PAGE_PORT}`));
+    await call('get_text', { tabId });
+    await sleep(160);
+    await assertVioletEdge(p);
     const pending = call('handoff', { tabId, message: 'Please solve the CAPTCHA, then press Done.', timeoutSec: 30 });
-    await sleep(1200);
-    await p.screenshot({ path: path.join(SHOTS, 'hc-handoff.png') });
-    await p.keyboard.press('Enter');
+    try {
+      await sleep(260);
+      assert.deepEqual(await edgePixel(p), white, 'the handoff clears the glow before its normal timeout');
+      await p.screenshot({ path: path.join(SHOTS, 'hc-handoff.png') });
+    } finally {
+      await p.keyboard.press('Enter');
+    }
     assert.match((await pending).text, /user says they are done/);
   });
   await step('handoff on a CAPTCHA continues by itself once it is solved', async () => {
@@ -664,6 +827,7 @@ try {
       const status = JSON.parse((await call('browser_status')).text);
       assert.equal(status.tabLock.state, 'locked');
       assert.deepEqual(status.tabs.map((tab) => tab.title), ['Two']);
+      assert.deepEqual(await edgePixel(userTab), white, 'the lock alone does not light an idle tab');
       const [locked] = status.tabs;
       assert.equal(hermesRequests.length, before);
       assert.equal(await sw.evaluate((id) => chrome.tabs.get(id).then((t) => t.groupId), locked.tabId), group,
@@ -717,6 +881,7 @@ try {
         await approve('Allow');
         assert.match(await pending, /approved page changed/i);
         assert.equal(await userTab.inputValue('#n'), '');
+        assert.deepEqual(await edgePixel(userTab), white, 'a rejected stale approval never lights the reloaded document');
       } finally {
         await sw.evaluate((watchHosts) => chrome.storage.local.set({ watchHosts }), originalWatch);
       }

@@ -25,6 +25,7 @@ The extension connects out to Hermes, so your laptop needs no open ports. When t
 
 ## Watching it work
 
+- **Page glow**: a violet rim hugs the edges of each webpage Hermes is reading or operating, with lavender and coral highlights sweeping in opposite directions. An idle tab does not glow just because it is grouped or locked. The glow clears on pause and handoff, never blocks input, and is hidden from Hermes screenshots. Reduced-motion settings keep the rim steady without any movement or fades.
 - **Plan strip**: for multi-step tasks a slim bar at the top of the page shows the plan, the current step and progress (`Delulu · Exporting the CSV · 3/5`), with pause and stop. The tab group title follows along (`⏳ Delulu 3/5`).
 - **A reason for every action**: every click, keystroke and key press must carry a short reason ("Opening the date picker"). It appears on approval prompts, in the side panel and in Activity; actions without one are refused.
 - **Takeover**: touch the mouse or keyboard in the agent's tab and it pauses on its own ("You took over… Press ▶ when it can continue"). Pause and resume also from the strip, the side panel, or **⌥⇧.** (Alt+Shift+.).
