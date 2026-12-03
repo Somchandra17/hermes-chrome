@@ -268,12 +268,16 @@ function renderTabLock() {
   tabLockButton.disabled = !m.connected || !m.supported || m.pending || tabLockSubmitting || !!m.other
     || (!locked && !tabLockCandidate);
   tabLockButton.setAttribute('aria-pressed', String(locked));
+  tabLockButton.title = locked ? 'Turn off to release this tab' : 'Turn on to work only on this tab';
+  $('tabWork').dataset.active = String(m.state === 'locked');
   const label = m.error || (m.pending ? 'Updating tab lock…' : m.other ? `Locked in ${m.other}`
     : !m.connected ? 'Not connected to Hermes' : !m.supported ? 'Update Hermes to use tab lock'
-    : m.state === 'locked' ? `Locked to: ${m.title}` : locked ? 'Locked tab unavailable'
-    : tabLockCandidate ? `Current tab: ${tabLockCandidate.title || tabLockCandidate.url}` : 'Select a website tab');
+    : m.state === 'locked' ? `Only this tab · ${m.title}` : locked ? 'Locked tab unavailable'
+    : tabLockCandidate ? (tabLockCandidate.title || tabLockCandidate.url) : 'Select a website tab');
   $('tabLockStatus').textContent = $('tabLockStatus').title = label;
+  $('tabLockStatus').dataset.error = String(!!m.error);
   $('useTab').disabled = locked || m.pending;
+  $('tabChip').hidden = locked;
 }
 
 async function refreshTabLockCandidate() {
@@ -570,7 +574,9 @@ function submitText(text, shown = text) {
   add('user', display); record('user', display);
   const tabIds = [...new Set(mentions.filter((m) => text.includes(`@[${m.label}]`)).map((m) => m.tabId))];
   mentions = [];
-  port.postMessage({ type: 'send', text: text || 'See the attached files.', useTab: $('useTab').checked, mentions: tabIds, images, files, ...chosenModel() });
+  const useTab = $('useTab').checked && !$('useTab').disabled && !$('tabChip').hidden && tabLockState?.state === 'off';
+  port.postMessage({ type: 'send', text: text || 'See the attached files.', useTab, lockRevision: tabLockState?.revision,
+    mentions: tabIds, images, files, ...chosenModel() });
   attachments = [];
   renderAttachments();
 }
@@ -653,11 +659,17 @@ function renderUpdate(n) {
       }
       box.innerHTML = `${head} Download it, unzip it over your current extension folder, then press Reload.
         <div class="acts"><button class="primary" type="button" data-act="download">Download</button><button class="ghost" type="button" data-act="reload">Reload extension</button></div>
-        ${u?.error ? `<div class="upd-msg">The update helper could not be used: ${esc(u.error)}</div>` : ''}
+        <div class="upd-msg"${u?.error ? '' : ' hidden'}>${u?.error ? `The update helper could not be used: ${esc(u.error)}` : ''}</div>
         <div class="setup">One-click updates from now on: run this once in Terminal on this computer.
           <div class="cmd"><code>${esc(u?.setup || '')}</code><button class="ghost" type="button" data-act="copy">Copy</button></div></div>`;
       box.querySelector('[data-act=download]').onclick = () => chrome.tabs.create({ url: n.url });
-      box.querySelector('[data-act=reload]').onclick = () => chrome.runtime.reload();
+      box.querySelector('[data-act=reload]').onclick = async () => {
+        const r = await chrome.runtime.sendMessage({ popup: 'reloadExtension' }).catch((e) => ({ error: e.message }));
+        if (r?.ok) return;
+        const msg = box.querySelector('.upd-msg');
+        msg.textContent = r?.error || 'Could not reload the extension.';
+        msg.hidden = false;
+      };
       const copy = box.querySelector('[data-act=copy]');
       copy.onclick = () => navigator.clipboard.writeText(u?.setup || '').then(() => { copy.textContent = 'Copied'; },
         () => { getSelection().selectAllChildren(box.querySelector('.cmd code')); copy.textContent = 'Press ⌘C'; });

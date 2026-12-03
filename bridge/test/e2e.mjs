@@ -636,6 +636,7 @@ try {
   await step('side panel: lock a user tab without sending a message', async () => {
     const panel = await ctx.newPage();
     const userTab = await ctx.newPage();
+    let replacement;
     try {
       await panel.goto(`chrome-extension://${extId}/sidepanel.html`);
       await userTab.goto(`http://127.0.0.1:${PAGE_PORT}/two`);
@@ -648,6 +649,8 @@ try {
       await userTab.bringToFront();
       const before = hermesRequests.length;
       await panel.waitForFunction(() => tabLockCandidate?.title === 'Two' && !document.querySelector('#tabLock').disabled);
+      const group = await sw.evaluate(() => groupId());
+      assert.ok(Number.isInteger(group), 'the default Hermes group already exists');
       const candidate = await panel.evaluate(() => tabLockCandidate);
       await testPage().bringToFront();
       await panel.evaluate((tab) => port.postMessage({ type: 'toggle_tab_lock', operation: 'acquire', revision: tabLockState.revision, ...tab }), candidate);
@@ -657,12 +660,30 @@ try {
       await panel.waitForFunction(() => tabLockCandidate?.title === 'Two' && !document.querySelector('#tabLock').disabled);
       // The harness loads the panel in a regular tab. A DOM click keeps the test page in front.
       await panel.locator('#tabLock').evaluate((el) => el.click(), undefined, { timeout: 3000 });
-      await panel.waitForFunction(() => document.querySelector('#tabLock').getAttribute('aria-pressed') === 'true');
+      await panel.waitForFunction(() => document.querySelector('#tabLock[aria-pressed="true"]:enabled'));
       const status = JSON.parse((await call('browser_status')).text);
       assert.equal(status.tabLock.state, 'locked');
       assert.deepEqual(status.tabs.map((tab) => tab.title), ['Two']);
       const [locked] = status.tabs;
       assert.equal(hermesRequests.length, before);
+      assert.equal(await sw.evaluate((id) => chrome.tabs.get(id).then((t) => t.groupId), locked.tabId), group,
+        'the locked tab joins the existing Hermes group');
+      assert.equal(await panel.locator('#tabLock').textContent().then((s) => s.trim()), 'Make Hermes work on this tab');
+      assert.equal(await panel.textContent('#tabLockStatus'), 'Only this tab · Two');
+      const reload = await panel.evaluate(() => chrome.runtime.sendMessage({ popup: 'reloadExtension' }));
+      assert.match(reload.error, /release this tab/i);
+      assert.equal(await sw.evaluate(async () => {
+        const scope = tabScope;
+        tabScope = null; // a restarted worker has not received relay state yet
+        try { return await reserveExtensionReload(); }
+        finally { tabScope = scope; }
+      }), false, 'stored lock state also blocks a reload before relay state arrives');
+      await panel.setViewportSize({ width: 350, height: 760 });
+      assert.equal(await panel.locator('#tabLock').evaluate((el) => el.scrollWidth > el.clientWidth), false);
+      await panel.emulateMedia({ colorScheme: 'dark' });
+      await panel.screenshot({ path: path.join(SHOTS, 'hc-tab-lock-dark.png') });
+      await panel.emulateMedia({ colorScheme: 'light' });
+      await panel.screenshot({ path: path.join(SHOTS, 'hc-tab-lock-light.png') });
       await panel.evaluate(() => port.postMessage({ type: 'toggle_tab_lock', operation: 'release', revision: tabLockState.revision - 1 }));
       await panel.waitForFunction(() => /tab lock changed/i.test(document.querySelector('#tabLockStatus').textContent));
       await testPage().bringToFront();
@@ -677,7 +698,6 @@ try {
       await assert.rejects(call('tab_close', { tabId: locked.tabId }), /locked/i);
       await assert.rejects(call('batch', { actions: [{ action: 'navigate', url: `http://127.0.0.1:${PAGE_PORT}/` }] }), /locked/i);
       assert.equal(JSON.parse((await call('report', { summary: 'Checked tab lock' })).text).closedExtraTabs, 0);
-      assert.equal(await sw.evaluate((id) => chrome.tabs.get(id).then((t) => t.groupId), locked.tabId), -1);
 
       const userUrl = `http://127.0.0.1:${PAGE_PORT}/?locked-user`;
       await userTab.goto(userUrl);
@@ -709,13 +729,59 @@ try {
         if (!tabScope?.other || tabLockSupported) throw new Error('A legacy relay widened the existing tab lock');
         await ws.onmessage({ data: JSON.stringify({ type: 'welcome', agentName: 'Delulu', tabLock: validScope }) });
       });
+      await panel.waitForFunction(() => !document.querySelector('#tabLock').disabled);
+      await panel.locator('#tabLock').evaluate((el) => el.click());
+      await panel.waitForFunction(() => tabLockState.state === 'off' && !tabLockState.pending);
+      assert.equal(await sw.evaluate((id) => chrome.tabs.get(id).then((t) => t.groupId), locked.tabId), -1);
+      await assert.rejects(call('get_text', { tabId: locked.tabId }), /not in the agent tab group/);
+      await userTab.bringToFront();
+      await panel.evaluate(() => port.postMessage({ type: 'send', text: 'Stale tab share', useTab: true, lockRevision: tabLockState.revision - 1 }));
+      await panel.waitForFunction(() => document.body.textContent.includes('The tab lock changed. Send your message again.'));
+      assert.equal(await sw.evaluate((id) => chrome.tabs.get(id).then((t) => t.groupId), locked.tabId), -1);
+      const interrupted = await sw.evaluate(async (id) => {
+        const groupTabs = chrome.tabs.group;
+        let didGroup = false;
+        chrome.tabs.group = async (args) => {
+          if (!args.tabIds.includes(id)) throw new Error('fixture was not active');
+          const gid = await groupTabs(args);
+          didGroup = true;
+          applyTabScope({ other: 'Test browser' }); // another relay device acquires during the Chrome write
+          return gid;
+        };
+        try {
+          const result = await adoptActiveTab(scopeRevision);
+          return { didGroup, result };
+        }
+        finally {
+          chrome.tabs.group = groupTabs;
+          applyTabScope(null);
+          await lockGrouping;
+        }
+      }, locked.tabId);
+      assert.deepEqual(interrupted, { didGroup: true, result: null }, 'the stale ordinary share is cancelled after the group write');
+      assert.equal(await sw.evaluate((id) => chrome.tabs.get(id).then((t) => t.groupId), locked.tabId), -1);
+      await panel.waitForFunction(() => !document.querySelector('#tabLock').disabled);
+      await panel.locator('#tabLock').evaluate((el) => el.click());
+      await panel.waitForFunction(() => document.querySelector('#tabLock[aria-pressed="true"]:enabled'));
+      replacement = await ctx.newPage();
+      await replacement.goto(`http://127.0.0.1:${PAGE_PORT}/two?replacement`);
+      // Model Chromium's onReplaced event: the new tab inherits group membership, not the grant.
+      const replacementId = await sw.evaluate(async ({ group, originalId }) => {
+        const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+        await chrome.tabs.group({ groupId: group, tabIds: [active.id] });
+        onTabReplaced(active.id, originalId);
+        return active.id;
+      }, { group, originalId: locked.tabId });
       await userTab.close();
       assert.equal(JSON.parse((await call('browser_status')).text).tabLock.state, 'unavailable');
       await assert.rejects(call('get_text'), /locked tab.*unavailable/i);
       await panel.locator('#tabLock').evaluate((el) => el.click());
-      await panel.waitForFunction(() => document.querySelector('#tabLock').getAttribute('aria-pressed') === 'false');
+      await panel.waitForFunction(() => tabLockState.state === 'off' && !tabLockState.pending);
+      assert.equal(await sw.evaluate((id) => chrome.tabs.get(id).then((t) => t.groupId), replacementId), -1);
+      await assert.rejects(call('get_text', { tabId: replacementId }), /not in the agent tab group/);
       assert.match((await call('get_text', { tabId })).text, /Sign up/);
     } finally {
+      await replacement?.close().catch(() => {});
       await userTab.close().catch(() => {});
       await panel.close();
     }

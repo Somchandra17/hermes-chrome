@@ -231,11 +231,30 @@ async function checkUpdater() {
     return { installed: false, error: /not found/i.test(why) ? '' : why };
   }
 }
+let extensionReloadPending = false;
+async function reserveExtensionReload() {
+  if (extensionReloadPending) return false;
+  extensionReloadPending = true;
+  const [{ hcLockedGroup }, { hcTabLockMarker }] = await Promise.all([
+    chrome.storage.session.get('hcLockedGroup'), chrome.storage.local.get('hcTabLockMarker'),
+  ]).catch(() => [{}, { hcTabLockMarker: true }]);
+  if (hcLockedGroup || hcTabLockMarker || tabScope?.token || lockRequest || groupingRevision !== null) {
+    extensionReloadPending = false;
+    return false;
+  }
+  return true;
+}
+const RELEASE_BEFORE_RELOAD = 'Release this tab before reloading or updating the extension.';
+
 async function runUpdate() {
+  if (!(await reserveExtensionReload())) return { ok: false, error: RELEASE_BEFORE_RELOAD };
   let r;
   try { r = await chrome.runtime.sendNativeMessage(UPDATER, { cmd: 'update' }); }
-  catch (e) { return { ok: false, error: `The update helper is not available (${e.message}).` }; }
-  if (!r?.ok) return { ok: false, error: r?.error || 'The update helper did not answer.' };
+  catch (e) { r = { ok: false, error: `The update helper is not available (${e.message}).` }; }
+  if (!r?.ok) {
+    extensionReloadPending = false;
+    return { ok: false, error: r?.error || 'The update helper did not answer.' };
+  }
   setTimeout(() => chrome.runtime.reload(), 400); // let the reply reach the page first
   return r;
 }
@@ -283,6 +302,14 @@ chrome.runtime.onMessage.addListener((msg, _s, sendResponse) => {
   if (msg?.popup === 'pair') { pair(msg.code).then(sendResponse); return true; }
   if (msg?.popup === 'updaterStatus') { checkUpdater().then((r) => sendResponse({ ...r, setup: UPDATER_SETUP })); return true; }
   if (msg?.popup === 'runUpdate') { runUpdate().then(sendResponse); return true; }
+  if (msg?.popup === 'reloadExtension') {
+    reserveExtensionReload().then((reserved) => {
+      if (!reserved) { sendResponse({ ok: false, error: RELEASE_BEFORE_RELOAD }); return; }
+      sendResponse({ ok: true });
+      setTimeout(() => chrome.runtime.reload(), 100);
+    });
+    return true;
+  }
   if (msg?.popup === 'pluginUpdateStatus') { sendResponse({ available: canUpdatePlugin && ws?.readyState === 1 }); return; }
   if (msg?.popup === 'runPluginUpdate') { updatePlugin().then(sendResponse); return true; }
   if (msg?.popup === 'unpair') {
@@ -298,12 +325,18 @@ let lastTabId = null;
 // The relay owns the profile-wide restriction. A browser-session record binds it to a tab ID.
 let relayReady = false, tabLockSupported = false, tabScope = null, lockRequest = null, previousTabId = null;
 let scopeRevision = 0;
+let lockGrouping = Promise.resolve();
+let groupingRevision = null;
+const replacedTabIds = new Map();
+let pendingTabShare = null;
 const LOCK_UNAVAILABLE = 'The locked tab is unavailable. Unlock it and select a tab again.';
 const LOCK_ONLY = 'Hermes is locked to one tab. Unlock it to use a different tab or this action.';
 
 function applyTabScope(scope, response) {
+  let changed = false;
   if (tabLockSupported) chrome.storage.local.set({ hcTabLockMarker: !!scope }).catch(() => {});
   if (scope?.token !== tabScope?.token || scope?.other !== tabScope?.other) {
+    changed = true;
     scopeRevision++;
     if (!tabScope) previousTabId = lastTabId;
     tabScope = scope;
@@ -315,7 +348,19 @@ function applyTabScope(scope, response) {
     clearTimeout(lockRequest.timer);
     lockRequest = null;
   }
-  sendTabLockStatus(response?.error);
+  if (changed || !response) {
+    const revision = scopeRevision;
+    groupingRevision = revision;
+    lockGrouping = lockGrouping.then(async () => {
+      let error = response?.error;
+      try { await syncLockedTabGroup(revision); }
+      catch { error = 'Could not update the Hermes tab group.'; }
+      if (revision === scopeRevision) {
+        groupingRevision = null;
+        await sendTabLockStatus(error);
+      }
+    }).catch(() => {});
+  } else sendTabLockStatus(response?.error);
 }
 
 async function eligibleTab(tab) {
@@ -326,7 +371,7 @@ async function lockedTab() {
   const token = tabScope?.token;
   if (!token) return null;
   const { hcTabLock } = await chrome.storage.session.get('hcTabLock');
-  if (hcTabLock?.token !== token) return null;
+  if (hcTabLock?.token !== token || replacedTabIds.has(hcTabLock.tabId)) return null;
   const tab = await chrome.tabs.get(hcTabLock.tabId).catch(() => null);
   return await eligibleTab(tab) && !certErrors.has(tab.id) && tabScope?.token === token ? tab : null;
 }
@@ -336,13 +381,14 @@ async function sendTabLockStatus(error) {
   const tab = await lockedTab();
   if (revision !== scopeRevision) return;
   toPanels({ type: 'tab_lock', supported: tabLockSupported, connected: ws?.readyState === 1,
-    pending: !!lockRequest, state: tab ? 'locked' : tabScope ? 'unavailable' : 'off',
+    pending: !!lockRequest || groupingRevision === revision, state: tab ? 'locked' : tabScope ? 'unavailable' : 'off',
     revision, other: tabScope?.other, title: tab?.title || tab?.url, error });
 }
 
 async function toggleTabLock({ operation, revision: expectedRevision, tabId, windowId, url }) {
+  if (extensionReloadPending) return sendTabLockStatus('Wait for the extension to finish reloading.');
   if (!relayReady || !tabLockSupported || ws?.readyState !== 1) return sendTabLockStatus('Connect to a Hermes relay that supports tab locking.');
-  if (lockRequest || busy || rec) return sendTabLockStatus('Stop recording or wait for browser work to finish before changing the lock.');
+  if (lockRequest || groupingRevision !== null || pendingTabShare !== null || busy || rec) return sendTabLockStatus('Stop recording or wait for browser work to finish before changing the lock.');
   if (tabScope?.other) return sendTabLockStatus(`Unlock the tab in ${tabScope.other} first.`);
   const expected = tabScope?.token ?? null;
   if (expectedRevision !== scopeRevision || operation !== (expected ? 'release' : 'acquire')) {
@@ -404,7 +450,23 @@ function tabLockChanged(tabId, changedUrl) {
   }).catch(() => {});
 }
 chrome.tabs.onRemoved.addListener((id) => tabLockChanged(id));
-chrome.tabs.onReplaced.addListener((_, removed) => tabLockChanged(removed));
+function onTabReplaced(added, removed) {
+  replacedTabIds.set(removed, added); // fence access immediately, before awaiting storage
+  tabLockChanged(removed);
+  lockGrouping = lockGrouping.then(async () => {
+    const { hcLockedGroup } = await chrome.storage.session.get('hcLockedGroup');
+    if (hcLockedGroup) {
+      const tabId = replacementOf(hcLockedGroup.tabId);
+      if (tabId !== hcLockedGroup.tabId) await chrome.storage.session.set({ hcLockedGroup: { ...hcLockedGroup, tabId } });
+    }
+  }).catch(() => {});
+}
+chrome.tabs.onReplaced.addListener(onTabReplaced);
+
+function replacementOf(tabId) {
+  while (replacedTabIds.has(tabId)) tabId = replacedTabIds.get(tabId);
+  return tabId;
+}
 
 async function groupId() {
   const { hcGroupId } = await chrome.storage.session.get('hcGroupId');
@@ -412,19 +474,56 @@ async function groupId() {
   try { await chrome.tabGroups.get(hcGroupId); return hcGroupId; } catch { return null; }
 }
 
-async function addToGroup(tabId) {
+async function addToGroup(tabId, stillAllowed = () => true) {
   const s = await settings();
   let gid = await groupId();
+  if (!stillAllowed()) return null;
   if (gid != null) await chrome.tabs.group({ groupId: gid, tabIds: [tabId] });
   else {
     gid = await chrome.tabs.group({ tabIds: [tabId] });
     await chrome.storage.session.set({ hcGroupId: gid });
     await chrome.tabGroups.update(gid, { title: `⏳ ${s.agentName}`, color: s.groupColor });
   }
+  return gid;
+}
+
+async function restoreTabGroup(tab, destination, previousGroup) {
+  if (!tab || tab.groupId !== destination) return;
+  const original = previousGroup < 0 ? null : await chrome.tabGroups.get(previousGroup).catch(() => null);
+  if (original?.windowId === tab.windowId) await chrome.tabs.group({ groupId: previousGroup, tabIds: [tab.id] });
+  else await chrome.tabs.ungroup([tab.id]);
+}
+
+// Group membership is a visual affordance, not a second grant. Remember tabs added solely
+// by the lock so unlocking doesn't accidentally leave them accessible to ordinary tools.
+async function syncLockedTabGroup(revision) {
+  if (revision !== scopeRevision) return;
+  const { hcLockedGroup } = await chrome.storage.session.get('hcLockedGroup');
+  if (revision !== scopeRevision) return;
+  const token = tabScope?.token;
+  if (hcLockedGroup && hcLockedGroup.token !== token) {
+    const { previousGroup } = hcLockedGroup;
+    const gid = await groupId();
+    let tabId;
+    do {
+      tabId = replacementOf(hcLockedGroup.tabId);
+      const existing = await chrome.tabs.get(tabId).catch(() => null);
+      if (gid != null) await restoreTabGroup(existing, gid, previousGroup);
+    } while (tabId !== replacementOf(hcLockedGroup.tabId));
+    await chrome.storage.session.remove('hcLockedGroup');
+  }
+  if (!token || revision !== scopeRevision) return;
+  const tab = await lockedTab();
+  const gid = await groupId();
+  if (!tab || revision !== scopeRevision || tab.groupId === gid) return;
+  if (hcLockedGroup?.token !== token) {
+    await chrome.storage.session.set({ hcLockedGroup: { token, tabId: tab.id, previousGroup: tab.groupId } });
+  }
+  await addToGroup(tab.id, () => revision === scopeRevision);
 }
 
 async function setGroupStatus(icon) {
-  if (tabScope || lockRequest) return;
+  if (tabScope?.other || lockRequest) return;
   const gid = await groupId();
   if (gid == null) return;
   const s = await settings();
@@ -434,8 +533,11 @@ async function setGroupStatus(icon) {
 }
 
 async function agentTabs() {
-  const gid = await groupId();
-  return gid == null ? [] : chrome.tabs.query({ groupId: gid });
+  const [gid, { hcLockedGroup }] = await Promise.all([groupId(), chrome.storage.session.get('hcLockedGroup')]);
+  if (gid == null) return [];
+  const tabs = await chrome.tabs.query({ groupId: gid });
+  const excluded = replacementOf(hcLockedGroup?.tabId);
+  return tabs.filter((tab) => tab.id !== excluded && tab.id !== replacementOf(pendingTabShare?.tabId));
 }
 
 // List entries may be typed as "PayPal.com", "https://paypal.com/", "*.paypal.com" or Unicode; compare them as
@@ -1480,13 +1582,29 @@ async function mentionedTabs(ids, notice) {
   return out;
 }
 
-async function adoptActiveTab() {
-  if (tabScope || lockRequest) return null;
-  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  if (!(await eligibleTab(tab)) || tabScope || lockRequest) return null;
-  await addToGroup(tab.id);
-  lastTabId = tab.id;
-  return tab;
+async function adoptActiveTab(revision) {
+  await lockGrouping; // don't race returning a temporarily grouped tab on unlock
+  const stillAllowed = () => revision === scopeRevision && !tabScope && !lockRequest;
+  if (!stillAllowed() || pendingTabShare) return null;
+  const share = pendingTabShare = {};
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    if (!(await eligibleTab(tab)) || !stillAllowed()) return null;
+    if (tab.groupId !== await groupId()) share.tabId = tab.id;
+    const gid = await addToGroup(tab.id, stillAllowed);
+    if (gid == null) return null;
+    if (!stillAllowed()) {
+      if (gid !== tab.groupId) {
+        const current = await chrome.tabs.get(replacementOf(tab.id)).catch(() => null);
+        await restoreTabGroup(current, gid, tab.groupId);
+      }
+      return null;
+    }
+    lastTabId = tab.id;
+    return tab;
+  } finally {
+    pendingTabShare = null;
+  }
 }
 
 chrome.runtime.onConnect.addListener((port) => {
@@ -1538,8 +1656,12 @@ chrome.runtime.onConnect.addListener((port) => {
     if (!relayReady || ws?.readyState !== 1) { port.postMessage({ type: 'chat_event', chatId, kind: 'error', message: 'Not connected to Hermes. Right-click the toolbar icon → Settings.' }); return; }
     haltUntil = 0;
     const revision = scopeRevision;
+    if (msg.useTab && msg.lockRevision !== revision) {
+      port.postMessage({ type: 'chat_event', chatId, kind: 'error', message: 'The tab lock changed. Send your message again.' });
+      return;
+    }
     const restricted = !!(tabScope || lockRequest);
-    const tab = restricted ? await lockedTab() : msg.useTab ? await adoptActiveTab() : null;
+    const tab = restricted ? await lockedTab() : msg.useTab ? await adoptActiveTab(revision) : null;
     const notice = (message) => port.postMessage({ type: 'chat_event', chatId, kind: 'notice', message });
     if (restricted && !tab) notice('Browser tools are restricted to the locked tab.');
     else if (msg.useTab && !tab) notice(await shareBlocker() || 'This tab could not be shared.');
