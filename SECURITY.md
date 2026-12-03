@@ -6,6 +6,8 @@ Hermes Chrome lets an AI agent control your real browser, with your logins. Read
 
 Once paired, your Hermes agent can open tabs, read pages, click, type and take screenshots **in the tabs of its own tab group**. It does not see or touch your other tabs unless you share one from the side panel (**Use this tab**). Anything you can do on a site where you are logged in, the agent can do too.
 
+**Use only this tab** is separate from sharing on send. It gives Hermes Chrome access to one web tab without moving it into the agent group and restricts other Hermes Chrome calls on the same relay (including scheduled tasks). Opening or closing tabs, direct URL navigation, replay, and page JavaScript evaluation are disabled while locked. Existing approvals still apply to clicks and typing on the locked tab. Links can navigate that tab or cause the site to open a new tab; Hermes will not adopt the new tab. This is not a site lock or a restriction on unrelated tools. If the selected tab closes, the browser disconnects, or a browser restart invalidates the grant, Hermes does not fall back to another tab. Unlock from the side panel, or use `/chrome unlock` with the native plugin.
+
 Guard rails you control (extension **Settings**):
 
 - **Blocked sites**: hosts the agent refuses to open or act on (put your bank, email admin, cloud consoles here). No snapshots are taken on them either.

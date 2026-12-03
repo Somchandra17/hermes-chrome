@@ -258,7 +258,69 @@ function renderSaved() {
 }
 
 // ------------------------------------------------------------ events from background
+const tabLockButton = $('tabLock');
+let tabLockState = null, tabLockCandidate = null, candidateRevision = 0, lockWindowId = null;
+let tabLockSubmitting = false;
+
+function renderTabLock() {
+  if (!tabLockState) return;
+  const m = tabLockState, locked = m.state !== 'off';
+  tabLockButton.disabled = !m.connected || !m.supported || m.pending || tabLockSubmitting || !!m.other
+    || (!locked && !tabLockCandidate);
+  tabLockButton.setAttribute('aria-pressed', String(locked));
+  const label = m.error || (m.pending ? 'Updating tab lock…' : m.other ? `Locked in ${m.other}`
+    : !m.connected ? 'Not connected to Hermes' : !m.supported ? 'Update Hermes to use tab lock'
+    : m.state === 'locked' ? `Locked to: ${m.title}` : locked ? 'Locked tab unavailable'
+    : tabLockCandidate ? `Current tab: ${tabLockCandidate.title || tabLockCandidate.url}` : 'Select a website tab');
+  $('tabLockStatus').textContent = $('tabLockStatus').title = label;
+  $('useTab').disabled = locked || m.pending;
+}
+
+async function refreshTabLockCandidate() {
+  const revision = ++candidateRevision;
+  tabLockCandidate = null;
+  renderTabLock();
+  if (lockWindowId == null) return;
+  const [tab] = await chrome.tabs.query({ windowId: lockWindowId, active: true }).catch(() => []);
+  if (revision !== candidateRevision) return;
+  if (tab && /^https?:/.test(tab.url || '')) {
+    tabLockCandidate = { tabId: tab.id, windowId: tab.windowId, url: tab.url, title: tab.title };
+  }
+  renderTabLock();
+}
+
+chrome.windows.getCurrent().then(({ id }) => { lockWindowId = id; refreshTabLockCandidate(); }).catch(() => {});
+chrome.tabs.onActivated.addListener(({ windowId }) => { if (windowId === lockWindowId) refreshTabLockCandidate(); });
+chrome.tabs.onUpdated.addListener((_, changed, tab) => {
+  if (tab.active && tab.windowId === lockWindowId && (changed.url || changed.title || changed.status === 'complete')) refreshTabLockCandidate();
+});
+
+tabLockButton.onclick = () => {
+  if (tabLockButton.disabled || !tabLockState) return;
+  const operation = tabLockState.state === 'off' ? 'acquire' : 'release';
+  // Send the identity rendered before the click. An asynchronous active-tab lookup here
+  // could bind a different page if the user switched tabs before Chrome serviced it.
+  const candidate = operation === 'acquire' ? tabLockCandidate : null;
+  tabLockSubmitting = true;
+  renderTabLock();
+  try {
+    port.postMessage({ type: 'toggle_tab_lock', operation, revision: tabLockState.revision,
+      tabId: candidate?.tabId, windowId: candidate?.windowId, url: candidate?.url });
+  } catch {
+    tabLockSubmitting = false;
+    renderTabLock();
+    $('tabLockStatus').textContent = 'Could not send the tab lock request.';
+  }
+};
+port.postMessage({ type: 'tab_lock_status' });
+
 port.onMessage.addListener((m) => {
+  if (m.type === 'tab_lock') {
+    tabLockState = m;
+    tabLockSubmitting = false;
+    renderTabLock();
+    return;
+  }
   if (m.type === 'hud') return applyHud(m.hud);
   if (m.type === 'rec') {
     teach = { state: m.recording ? 'recording' : 'review', steps: m.steps };

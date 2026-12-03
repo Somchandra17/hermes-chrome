@@ -114,6 +114,11 @@
     .bar { display: flex; align-items: center; gap: 4px; }
     .chip { height: 30px; display: inline-flex; align-items: center; gap: 6px; padding: 0 10px; border-radius: 999px; font-size: 12.5px; color: var(--muted); position: relative; }
     .chip:hover { background: var(--hover); color: var(--text); }
+    .lock-row { display: flex; align-items: center; gap: 4px; min-width: 0; padding-top: 4px; }
+    #tabLock { flex: 0 0 auto; }
+    #tabLock[aria-pressed="true"] { background: var(--hover); color: var(--text); }
+    #tabLock:disabled { opacity: .65; cursor: default; }
+    #tabLockStatus { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--muted); }
     #plusBtn { width: 30px; padding: 0; justify-content: center; }
     #tabChip input { position: absolute; opacity: 0; pointer-events: none; }
     #tabChip .sw { width: 8px; height: 8px; border-radius: 50%; border: 1.5px solid currentColor; }
@@ -206,6 +211,10 @@
     <input id="file" type="file" multiple hidden>
     <div class="box">
       <div id="atts"></div>
+      <div class="lock-row">
+        <button class="chip" id="tabLock" type="button" aria-pressed="false" aria-describedby="tabLockStatus" disabled>Use only this tab</button>
+        <span id="tabLockStatus" role="status"></span>
+      </div>
       <textarea id="input" rows="1" placeholder="Ask your agent…"></textarea>
       <div class="bar">
         <button class="chip" id="plusBtn" type="button" aria-haspopup="menu"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg><span class="sr">Attach</span></button>

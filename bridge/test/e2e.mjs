@@ -633,6 +633,93 @@ try {
     await panel.close();
     await userTab.close();
   });
+  await step('side panel: lock a user tab without sending a message', async () => {
+    const panel = await ctx.newPage();
+    const userTab = await ctx.newPage();
+    try {
+      await panel.goto(`chrome-extension://${extId}/sidepanel.html`);
+      await userTab.goto(`http://127.0.0.1:${PAGE_PORT}/two`);
+      await userTab.evaluate(() => {
+        const button = document.createElement('button');
+        button.textContent = 'Test locked input';
+        button.onclick = () => { document.querySelector('h1').textContent = 'Clicked in locked tab'; };
+        document.body.append(button);
+      });
+      await userTab.bringToFront();
+      const before = hermesRequests.length;
+      await panel.waitForFunction(() => tabLockCandidate?.title === 'Two' && !document.querySelector('#tabLock').disabled);
+      const candidate = await panel.evaluate(() => tabLockCandidate);
+      await testPage().bringToFront();
+      await panel.evaluate((tab) => port.postMessage({ type: 'toggle_tab_lock', operation: 'acquire', revision: tabLockState.revision, ...tab }), candidate);
+      await panel.waitForFunction(() => /selected tab changed/i.test(document.querySelector('#tabLockStatus').textContent));
+      assert.equal(JSON.parse((await call('browser_status')).text).tabLock.state, 'off');
+      await userTab.bringToFront();
+      await panel.waitForFunction(() => tabLockCandidate?.title === 'Two' && !document.querySelector('#tabLock').disabled);
+      // The harness loads the panel in a regular tab. A DOM click keeps the test page in front.
+      await panel.locator('#tabLock').evaluate((el) => el.click(), undefined, { timeout: 3000 });
+      await panel.waitForFunction(() => document.querySelector('#tabLock').getAttribute('aria-pressed') === 'true');
+      const status = JSON.parse((await call('browser_status')).text);
+      assert.equal(status.tabLock.state, 'locked');
+      assert.deepEqual(status.tabs.map((tab) => tab.title), ['Two']);
+      const [locked] = status.tabs;
+      assert.equal(hermesRequests.length, before);
+      await panel.evaluate(() => port.postMessage({ type: 'toggle_tab_lock', operation: 'release', revision: tabLockState.revision - 1 }));
+      await panel.waitForFunction(() => /tab lock changed/i.test(document.querySelector('#tabLockStatus').textContent));
+      await testPage().bringToFront();
+      assert.match((await call('get_text')).text, /Page two/);
+      const controls = (await call('read_page')).text;
+      const ref = controls.match(/(e\d+) button "Test locked input"/)?.[1];
+      assert.ok(ref, controls);
+      await call('click', { ref, why: 'Checking the locked tab input' });
+      assert.equal(await userTab.locator('h1').textContent(), 'Clicked in locked tab');
+      await assert.rejects(call('get_text', { tabId }), /locked/i);
+      await assert.rejects(call('tab_open', { url: `http://127.0.0.1:${PAGE_PORT}/`, newTab: true }), /locked/i);
+      await assert.rejects(call('tab_close', { tabId: locked.tabId }), /locked/i);
+      await assert.rejects(call('batch', { actions: [{ action: 'navigate', url: `http://127.0.0.1:${PAGE_PORT}/` }] }), /locked/i);
+      assert.equal(JSON.parse((await call('report', { summary: 'Checked tab lock' })).text).closedExtraTabs, 0);
+      assert.equal(await sw.evaluate((id) => chrome.tabs.get(id).then((t) => t.groupId), locked.tabId), -1);
+
+      const userUrl = `http://127.0.0.1:${PAGE_PORT}/?locked-user`;
+      await userTab.goto(userUrl);
+      const originalWatch = await sw.evaluate(async () => {
+        const { watchHosts } = await chrome.storage.local.get({ watchHosts: '' });
+        await chrome.storage.local.set({ watchHosts: '127.0.0.1' });
+        return watchHosts;
+      });
+      try {
+        const pending = call('type', { text: 'Must not be entered', why: 'Testing approval on this document' })
+          .then(() => '', (e) => e.message);
+        const approvalOpen = () => ctx.pages().some((pg) => pg.url().includes('/approve.html'));
+        for (let i = 0; i < 100 && !approvalOpen(); i++) await sleep(100);
+        assert.ok(approvalOpen(), 'approval window opened');
+        await userTab.reload(); // same tab and URL, different document
+        await userTab.locator('#n').focus();
+        await approve('Allow');
+        assert.match(await pending, /approved page changed/i);
+        assert.equal(await userTab.inputValue('#n'), '');
+      } finally {
+        await sw.evaluate((watchHosts) => chrome.storage.local.set({ watchHosts }), originalWatch);
+      }
+
+      await sw.evaluate(async () => {
+        // Simulate the hello response of an older relay after an extension worker restart.
+        const validScope = tabScope;
+        tabScope = null;
+        await ws.onmessage({ data: JSON.stringify({ type: 'welcome', agentName: 'Delulu' }) });
+        if (!tabScope?.other || tabLockSupported) throw new Error('A legacy relay widened the existing tab lock');
+        await ws.onmessage({ data: JSON.stringify({ type: 'welcome', agentName: 'Delulu', tabLock: validScope }) });
+      });
+      await userTab.close();
+      assert.equal(JSON.parse((await call('browser_status')).text).tabLock.state, 'unavailable');
+      await assert.rejects(call('get_text'), /locked tab.*unavailable/i);
+      await panel.locator('#tabLock').evaluate((el) => el.click());
+      await panel.waitForFunction(() => document.querySelector('#tabLock').getAttribute('aria-pressed') === 'false');
+      assert.match((await call('get_text', { tabId })).text, /Sign up/);
+    } finally {
+      await userTab.close().catch(() => {});
+      await panel.close();
+    }
+  });
   await step('update notice: badge, side panel banner, Settings line', async () => {
     const extId = new URL(sw.url()).host;
     await sw.evaluate(() => chrome.storage.local.set({ updateNote: versionNote('99.0.0') }).then(() => setBadge('on')));
